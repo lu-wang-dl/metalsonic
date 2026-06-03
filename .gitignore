@@ -1,0 +1,25 @@
+# Build artifacts
+*.o
+*.lo
+*.air
+*.metallib
+*.dylib
+supertonic
+test_ops
+test_vocoder
+
+# Model weights (regenerate via convert.py)
+weights/
+*.stbin
+
+# Test outputs
+*.wav
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# macOS
+.DS_Store
