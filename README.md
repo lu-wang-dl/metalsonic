@@ -17,6 +17,8 @@ Supertonic TTS in ONNX Runtime hits ~5.2x realtime on an M1 Max for an 8-step de
 
 (135-token prompt, 8 denoise steps, steady state, M1 Max. Full history in `BENCHMARK_COMPARISON.md`.)
 
+For a full walkthrough — prereqs, getting Supertonic ONNX weights, converting, building, library usage, and troubleshooting — see [GUIDE.md](GUIDE.md).
+
 ## Build
 
 Requires macOS, Xcode (not just Command Line Tools — `metal` compiler lives in Xcode), and Apple Silicon.
