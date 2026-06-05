@@ -1214,11 +1214,15 @@ static void convnext_forward_v2(float *out, const float *in,
  */
 static void denoise_time_embed(float *time_emb, float t,
                                 const st_vector_estimator *ve) {
+    /* ONNX layout: angle = t * 1000 * exp(-log(10000) * i / 31), with the
+     * 64-dim sinusoidal embedding stored as [sin(0..31), cos(0..31)]
+     * (concatenated, not interleaved). */
     float sinusoidal[64];
     for (int i = 0; i < 32; i++) {
-        float freq = expf(-logf(10000.0f) * (float)i / 32.0f);
-        sinusoidal[2 * i]     = sinf(t * freq);
-        sinusoidal[2 * i + 1] = cosf(t * freq);
+        float freq = expf(-logf(10000.0f) * (float)i / 31.0f);
+        float angle = t * 1000.0f * freq;
+        sinusoidal[i]      = sinf(angle);
+        sinusoidal[32 + i] = cosf(angle);
     }
 
     /* MLP layer 0: [64] → [256] + bias, then GELU */
@@ -1909,9 +1913,11 @@ static st_tensor *stage_denoise_cpu(st_ctx *ctx, float duration,
     xattn_kv_cache_init(&kv_cache, text_emb->data, text_dim, text_len, &ctx->ve);
 
     for (int step = 0; step < steps; step++) {
-        float t_cur = 1.0f - (float)step / (float)steps;
-        float t_next = 1.0f - (float)(step + 1) / (float)steps;
-        float dt = t_next - t_cur;
+        /* Match ONNX: time encoder receives t = current_step/total_step (0 → (steps-1)/steps),
+         * and the update is x_t += (1/total_step) * velocity (positive). */
+        float t_cur = (float)step / (float)steps;
+        float t_next = (float)(step + 1) / (float)steps;
+        float dt = 1.0f / (float)steps;
 
         /* Compute velocity field */
         denoise_step(velocity,
@@ -2935,9 +2941,11 @@ static st_tensor *stage_denoise_gpu(st_ctx *ctx, float duration,
     st_metal_tensor_free(text_emb_gpu);
 
     for (int step = 0; step < steps; step++) {
-        float t_cur = 1.0f - (float)step / (float)steps;
-        float t_next = 1.0f - (float)(step + 1) / (float)steps;
-        float dt = t_next - t_cur;
+        /* Match ONNX: time encoder receives t = current_step/total_step (0 → (steps-1)/steps),
+         * and the update is x_t += (1/total_step) * velocity (positive). */
+        float t_cur = (float)step / (float)steps;
+        float t_next = (float)(step + 1) / (float)steps;
+        float dt = 1.0f / (float)steps;
 
         /* Compute velocity field on GPU */
         denoise_step_gpu(metal,
@@ -2970,6 +2978,57 @@ static st_tensor *stage_denoise_gpu(st_ctx *ctx, float duration,
     xattn_kv_cache_gpu_free(&kv_cache_gpu);
     st_metal_pool_release(metal, velocity);
     return xt;
+}
+
+/* Spec-faithful CPU denoiser (denoise2.c) — text RoPE cross-attn, style tanh
+ * cross-attn, classifier-free guidance. Replaces the structurally-wrong GPU/CPU
+ * denoisers above. Inputs are assembled channel-major to match the reference. */
+float *st_denoise2_run(st_ctx *ctx, const float *xt0, int L,
+                       const float *text_emb, int T, const float *text_mask,
+                       const float *style_ttl, const float *mask, int steps);
+
+static st_tensor *stage_denoise2(st_ctx *ctx, float duration,
+                                 const st_tensor *text_emb, int text_len,
+                                 const st_voice_style *style, int steps) {
+    int latent_dim = ctx->latent_dim * ctx->chunk_compress;   /* 144 */
+    int wav_samples = (int)(duration * ctx->sample_rate);
+    int chunk_size = ctx->base_chunk_size * ctx->chunk_compress;  /* 3072 */
+    int L = (wav_samples + chunk_size - 1) / chunk_size;
+    int T = text_len;
+
+    fprintf(stderr, "  Denoising (CPU/CFG): %d steps, latent [%d, %d], text [256, %d]\n",
+            steps, latent_dim, L, T);
+
+    /* Initial noise x ~ N(0,1), [144, L] channel-major */
+    int64_t xt_shape[] = { latent_dim, L };
+    st_tensor *xt = st_tensor_randn(2, xt_shape);
+
+    /* text_emb tensor is [1, 256, T] → data already channel-major [256, T] */
+    const float *te = text_emb->data;
+
+    /* style_ttl [1,50,256] → transpose to [256,50] channel-major */
+    float *style_ttl = malloc((size_t)256 * 50 * sizeof(float));
+    const float *sd = style->style_ttl->data;  /* [50,256] */
+    for (int s = 0; s < 50; s++)
+        for (int c = 0; c < 256; c++)
+            style_ttl[c * 50 + s] = sd[s * 256 + c];
+
+    /* masks: latent all-valid (single chunk), text mask all-valid */
+    float *lmask = malloc((size_t)L * sizeof(float));
+    for (int i = 0; i < L; i++) lmask[i] = 1.0f;
+    float *tmask = malloc((size_t)T * sizeof(float));
+    for (int i = 0; i < T; i++) tmask[i] = 1.0f;
+
+    float *latent_data = st_denoise2_run(ctx, xt->data, L, te, T, tmask, style_ttl, lmask, steps);
+
+    free(style_ttl); free(lmask); free(tmask);
+    st_tensor_free(xt);
+
+    int64_t out_shape[] = { 1, latent_dim, L };
+    st_tensor *latent = st_tensor_alloc(3, out_shape);
+    memcpy(latent->data, latent_data, (size_t)latent_dim * L * sizeof(float));
+    free(latent_data);
+    return latent;
 }
 
 /* Public wrapper for testing — exposes vocoder stage. */
@@ -3062,10 +3121,9 @@ int st_synthesize_timed(st_ctx *ctx,
         st_tensor *text_emb = stage_text_encode_cpu(ctx, text_ids, text_mask, text_len, style);
         if (timing) timing->text_encode_ms += ms_since(&ts);
 
-        /* Stage 4: Denoising (GPU if available, else CPU) */
+        /* Stage 4: Denoising — spec-faithful CPU path with CFG (denoise2.c) */
         clock_gettime(CLOCK_MONOTONIC, &ts);
-        st_tensor *latent = ctx->metal ? stage_denoise_gpu(ctx, duration, text_emb, text_len, style, steps)
-                                       : stage_denoise_cpu(ctx, duration, text_emb, text_len, style, steps);
+        st_tensor *latent = stage_denoise2(ctx, duration, text_emb, text_len, style, steps);
         if (timing) {
             timing->denoise_total_ms += ms_since(&ts);
             timing->denoise_steps = steps;

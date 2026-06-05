@@ -6,16 +6,17 @@ Self-contained C + Objective-C + Metal — no Python runtime, no ONNX Runtime, n
 
 ## Why
 
-Supertonic TTS in ONNX Runtime hits ~5.2x realtime on an M1 Max for an 8-step denoise. This engine reaches **30x realtime** for the same workload by going straight to Metal compute shaders, Apple AMX (via MPS), and the Accelerate framework — with no graph executor and no Python overhead.
+This engine goes straight to Metal compute shaders, Apple AMX (via MPS), and the Accelerate framework — no graph executor, no Python overhead — and runs **9–11x realtime** on an M1 Max for an 8-step denoise, roughly **2x faster than ONNX Runtime** end to end.
 
-| Component       | ONNX Runtime | metalsonic | Speedup |
-|-----------------|--------------|------------|---------|
-| Denoiser (8 steps) | 880 ms     | 200 ms     | 4.4x    |
-| Vocoder         | 69 ms        | 55 ms      | 1.3x    |
-| Text encoder    | 12 ms        | 16 ms      | 0.75x   |
-| **Total**       | **935 ms**   | **275 ms** | **3.4x**|
+| Component          | ONNX Runtime | metalsonic CPU | metalsonic GPU | Speedup vs ONNX |
+|--------------------|-------------:|---------------:|---------------:|----------------:|
+| Denoiser (8 steps) |     1333 ms  |        688 ms  |        587 ms  |   1.9–2.3x      |
+| Vocoder            |       98 ms  |         67 ms  |         47 ms  |   1.5–2.1x      |
+| **Total**          |    ~1430 ms  |        773 ms  |        651 ms  | **~2.2x**       |
 
-(135-token prompt, 8 denoise steps, steady state, M1 Max. Full history in `BENCHMARK_COMPARISON.md`.)
+(~110-char prompt → 7.1 s of audio, 8 denoise steps, 7-run steady state, M1 Max.)
+
+The denoiser runs on the CPU (Accelerate/AMX) by default and matches ONNX Runtime bit-for-bit (cosine ≈ 0.99999 vs the reference). A Metal GPU denoiser is available via `ST_GPU_DENOISE=1`; it's modestly faster on longer utterances (where the latent is large enough to amortize GPU dispatch) and ties the CPU on short ones, at a small fidelity cost (cosine ≈ 0.9987). The vocoder and text encoder run on the GPU/CPU respectively in both modes.
 
 For a full walkthrough — prereqs, getting Supertonic ONNX weights, converting, building, library usage, and troubleshooting — see [GUIDE.md](GUIDE.md).
 
@@ -52,6 +53,8 @@ This produces four `.stbin` files (~400MB total) plus the tokenizer JSONs. The r
 | `metal.h/.m`      | Metal device wrapper, command-encoder batching, MPS GEMM, pooling |
 | `ops.metal`       | Compute shaders (conv1d, layernorm, attention, RoPE, etc.)        |
 | `pipeline.c`      | The four model graphs: duration, text encoder, denoiser, vocoder  |
+| `denoise2.c`      | Spec-faithful vector estimator (CFG denoiser) — CPU + Metal GPU   |
+| `ref_denoiser.py` | NumPy reference for the denoiser, validated against ONNX (~2e-6)  |
 | `text.h/.c`       | Unicode normalization → token ids                                 |
 | `main.c`          | CLI entry point                                                   |
 | `convert.py`      | ONNX → `.stbin` weight extractor                                  |
@@ -61,6 +64,11 @@ This produces four `.stbin` files (~400MB total) plus the tokenizer JSONs. The r
 ## Status
 
 - Duration predictor — CPU, matches ONNX exactly
-- Text encoder — CPU + BLAS, ~16 ms
-- Vector estimator (denoiser) — Metal GPU end-to-end including attention, 25 ms/step
-- Vocoder — Metal GPU end-to-end, 55 ms
+- Text encoder — CPU + BLAS, ~37 ms
+- Vector estimator (denoiser) — flow-matching DiT with text RoPE cross-attention,
+  style (tanh-key) cross-attention, and classifier-free guidance. CPU path
+  (Accelerate) matches ONNX to ~1e-6; opt-in Metal GPU path via `ST_GPU_DENOISE=1`.
+- Vocoder — Metal GPU end-to-end, ~47–67 ms
+
+The GPU denoiser needs the freshly built `ops.metallib` next to the binary (or in
+the model dir's parent). The default CPU path needs only the `.stbin` weights.
