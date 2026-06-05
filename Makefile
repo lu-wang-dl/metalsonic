@@ -14,10 +14,10 @@ METALC    = DEVELOPER_DIR=$(XCODE_DEV) xcrun -sdk macosx metal
 METALLINK = DEVELOPER_DIR=$(XCODE_DEV) xcrun -sdk macosx metallib
 METALFLAGS = -std=metal3.0 -O2
 
-SRC_C   = main.c engine.c pipeline.c text.c
+SRC_C   = main.c engine.c pipeline.c text.c denoise2.c
 SRC_M   = metal.m
 OBJS    = $(SRC_C:.c=.o) $(SRC_M:.m=.o)
-LIB_C   = engine.c pipeline.c text.c
+LIB_C   = engine.c pipeline.c text.c denoise2.c
 LIB_M   = metal.m
 LIB_OBJS = $(LIB_C:.c=.lo) $(LIB_M:.m=.lo)
 LIB     = ops.metallib

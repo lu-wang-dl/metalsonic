@@ -90,6 +90,12 @@ struct st_metal_ctx {
     id<MTLComputePipelineState> ps_reshape_heads;
     id<MTLComputePipelineState> ps_unreshape_heads;
     id<MTLComputePipelineState> ps_linear_onnx;
+    /* denoise2 GPU path */
+    id<MTLComputePipelineState> ps_gelu_erf;
+    id<MTLComputePipelineState> ps_tanh;
+    id<MTLComputePipelineState> ps_dwconv_edge;
+    id<MTLComputePipelineState> ps_rope_half_norm;
+    id<MTLComputePipelineState> ps_layernorm6;
 
     /* Reusable command buffer (committed on sync) */
     id<MTLCommandBuffer> cmd_buf;
@@ -189,6 +195,11 @@ st_metal_ctx *st_metal_init(const char *metallib_path) {
     ctx->ps_reshape_heads    = make_pipeline(ctx, "reshape_heads_kernel");
     ctx->ps_unreshape_heads  = make_pipeline(ctx, "unreshape_heads_kernel");
     ctx->ps_linear_onnx      = make_pipeline(ctx, "linear_onnx_kernel");
+    ctx->ps_gelu_erf         = make_pipeline(ctx, "gelu_erf_kernel");
+    ctx->ps_tanh             = make_pipeline(ctx, "tanh_kernel");
+    ctx->ps_dwconv_edge      = make_pipeline(ctx, "dwconv_edge_kernel");
+    ctx->ps_rope_half_norm   = make_pipeline(ctx, "rope_half_norm_kernel");
+    ctx->ps_layernorm6       = make_pipeline(ctx, "layernorm6_kernel");
 
     fprintf(stderr, "Metal initialized: %s, unified memory: %luMB\n",
             [[ctx->device name] UTF8String],
@@ -877,4 +888,73 @@ void st_metal_sync(st_metal_ctx *ctx) {
         [ctx->cmd_buf waitUntilCompleted];
         ctx->cmd_buf = nil;
     }
+}
+
+/* ─── denoise2 GPU helpers ──────────────────────────────────────── */
+
+void st_metal_gelu_erf(st_metal_ctx *ctx, st_tensor *out, const st_tensor *in, int n) {
+    ElemParams params = { .count = n };
+    DISPATCH_1D(ctx, ctx->ps_gelu_erf, n,
+        [enc setBuffer:get_metal_buf(ctx, out) offset:0 atIndex:0];
+        [enc setBuffer:get_metal_buf(ctx, in)  offset:0 atIndex:1];
+        [enc setBytes:&params length:sizeof(params) atIndex:2];
+    );
+}
+
+void st_metal_tanh(st_metal_ctx *ctx, st_tensor *out, const st_tensor *in, int n) {
+    ElemParams params = { .count = n };
+    DISPATCH_1D(ctx, ctx->ps_tanh, n,
+        [enc setBuffer:get_metal_buf(ctx, out) offset:0 atIndex:0];
+        [enc setBuffer:get_metal_buf(ctx, in)  offset:0 atIndex:1];
+        [enc setBytes:&params length:sizeof(params) atIndex:2];
+    );
+}
+
+/* Depthwise conv1d, symmetric edge padding, dilation. in/out [C,L], weight [C,K]. */
+void st_metal_dwconv_edge(st_metal_ctx *ctx, st_tensor *out, const st_tensor *in,
+                          const st_tensor *weight, const st_tensor *bias,
+                          int channels, int length, int kernel, int dilation) {
+    ConvParams params = {
+        .in_channels = channels, .out_channels = channels, .length = length,
+        .kernel_size = kernel, .dilation = dilation, .groups = channels,
+        .in_per_group = 1, .out_per_group = 1,
+        .pad = (kernel / 2) * dilation, .has_bias = (bias != NULL),
+    };
+    DISPATCH_2D(ctx, ctx->ps_dwconv_edge, length, channels,
+        [enc setBuffer:get_metal_buf(ctx, out)    offset:0 atIndex:0];
+        [enc setBuffer:get_metal_buf(ctx, in)     offset:0 atIndex:1];
+        [enc setBuffer:get_metal_buf(ctx, weight) offset:0 atIndex:2];
+        [enc setBuffer:get_metal_buf(ctx, bias ? bias : weight) offset:0 atIndex:3];
+        [enc setBytes:&params length:sizeof(params) atIndex:4];
+    );
+}
+
+/* Rotate-half RoPE, positions normalized by seqnorm (inv_scale = 1/seqnorm).
+ * data [n_heads, seq, head_dim] in place. */
+void st_metal_rope_half_norm(st_metal_ctx *ctx, st_tensor *data,
+                             const st_tensor *theta, const st_tensor *incr,
+                             int n_heads, int seq, int head_dim, float inv_scale) {
+    DISPATCH_2D(ctx, ctx->ps_rope_half_norm, head_dim / 2, n_heads * seq,
+        [enc setBuffer:get_metal_buf(ctx, data)  offset:0 atIndex:0];
+        [enc setBuffer:get_metal_buf(ctx, theta) offset:0 atIndex:1];
+        [enc setBuffer:get_metal_buf(ctx, incr)  offset:0 atIndex:2];
+        [enc setBytes:&n_heads   length:sizeof(int)   atIndex:3];
+        [enc setBytes:&seq       length:sizeof(int)   atIndex:4];
+        [enc setBytes:&head_dim  length:sizeof(int)   atIndex:5];
+        [enc setBytes:&inv_scale length:sizeof(float) atIndex:6];
+    );
+}
+
+void st_metal_layernorm6(st_metal_ctx *ctx, st_tensor *out, const st_tensor *in,
+                         const st_tensor *weight, const st_tensor *bias, int n, int dim){
+    int has_w = (weight!=NULL);
+    DISPATCH_2D_TG(ctx, ctx->ps_layernorm6, 32, n, 32, 1,
+        [enc setBuffer:get_metal_buf(ctx, in)  offset:0 atIndex:0];
+        [enc setBuffer:get_metal_buf(ctx, out) offset:0 atIndex:1];
+        [enc setBuffer:get_metal_buf(ctx, weight?weight:in) offset:0 atIndex:2];
+        [enc setBuffer:get_metal_buf(ctx, bias?bias:in)     offset:0 atIndex:3];
+        [enc setBytes:&n   length:sizeof(int) atIndex:4];
+        [enc setBytes:&dim length:sizeof(int) atIndex:5];
+        [enc setBytes:&has_w length:sizeof(int) atIndex:6];
+    );
 }

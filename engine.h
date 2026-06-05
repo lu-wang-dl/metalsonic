@@ -312,6 +312,10 @@ struct st_ctx {
 
     /* Metal state */
     void    *metal;            /* st_metal_ctx* */
+
+    /* Vector-estimator weight file, kept live so the spec-faithful denoiser
+     * (denoise2.c) can fetch tensors by name. References mmap'd memory. */
+    void    *ve_wf;            /* st_weight_file* */
 };
 
 /* ─── CPU ops (fallback / validation) ─────────────────────────── */

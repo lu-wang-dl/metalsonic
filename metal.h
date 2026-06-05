@@ -150,4 +150,17 @@ void st_metal_gemm(st_metal_ctx *ctx,
  * If in batch mode, ends the batch encoder first. */
 void st_metal_sync(st_metal_ctx *ctx);
 
+/* ─── denoise2 GPU helpers ──────────────────────────────────────── */
+void st_metal_gelu_erf(st_metal_ctx *ctx, st_tensor *out, const st_tensor *in, int n);
+void st_metal_tanh(st_metal_ctx *ctx, st_tensor *out, const st_tensor *in, int n);
+void st_metal_dwconv_edge(st_metal_ctx *ctx, st_tensor *out, const st_tensor *in,
+                          const st_tensor *weight, const st_tensor *bias,
+                          int channels, int length, int kernel, int dilation);
+void st_metal_rope_half_norm(st_metal_ctx *ctx, st_tensor *data,
+                             const st_tensor *theta, const st_tensor *incr,
+                             int n_heads, int seq, int head_dim, float inv_scale);
+
+void st_metal_layernorm6(st_metal_ctx *ctx, st_tensor *out, const st_tensor *in,
+                         const st_tensor *weight, const st_tensor *bias, int n, int dim);
+
 #endif /* METAL_H */

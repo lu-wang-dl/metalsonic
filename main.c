@@ -580,6 +580,9 @@ st_ctx *st_load(const char *model_dir) {
 
     /* Note: we don't free wf[] — tensor data is mmap'd and referenced by ctx */
 
+    /* Keep the vector-estimator weight file live for the spec-faithful denoiser. */
+    ctx->ve_wf = wf[2];
+
     return ctx;
 }
 

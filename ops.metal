@@ -761,3 +761,115 @@ kernel void linear_onnx_kernel(
     if (has_bias) sum += bias[o];
     out[b * out_features + o] = sum;
 }
+
+/* ─── Denoiser-specific kernels (denoise2 GPU path) ─────────────── */
+
+/* erf approximation (Abramowitz & Stegun 7.1.26, max err ~1.5e-7). */
+static inline float erf_approx(float x) {
+    float s = x < 0.0f ? -1.0f : 1.0f;
+    float ax = fabs(x);
+    float t = 1.0f / (1.0f + 0.3275911f * ax);
+    float y = 1.0f - (((((1.061405429f * t - 1.453152027f) * t) + 1.421413741f) * t
+                       - 0.284496736f) * t + 0.254829592f) * t * exp(-ax * ax);
+    return s * y;
+}
+
+/* Exact erf GELU (matches CPU denoise2). Grid: (count,1,1). */
+kernel void gelu_erf_kernel(
+    device float       *out [[buffer(0)]],
+    device const float *in  [[buffer(1)]],
+    constant ElemParams &p  [[buffer(2)]],
+    uint gid [[thread_position_in_grid]])
+{
+    if ((int)gid >= p.count) return;
+    float x = in[gid];
+    out[gid] = x * 0.5f * (1.0f + erf_approx(x * 0.70710678118f));
+}
+
+/* Elementwise tanh. Grid: (count,1,1). */
+kernel void tanh_kernel(
+    device float       *out [[buffer(0)]],
+    device const float *in  [[buffer(1)]],
+    constant ElemParams &p  [[buffer(2)]],
+    uint gid [[thread_position_in_grid]])
+{
+    if ((int)gid >= p.count) return;
+    out[gid] = tanh(in[gid]);
+}
+
+/* Depthwise conv1d with symmetric EDGE (replicate) padding + dilation.
+ * in/out: [C, L] channel-major. weight: [C, K]. Grid: (L, C, 1). */
+kernel void dwconv_edge_kernel(
+    device float       *out    [[buffer(0)]],
+    device const float *in     [[buffer(1)]],
+    device const float *weight [[buffer(2)]],
+    device const float *bias   [[buffer(3)]],
+    constant ConvParams &p     [[buffer(4)]],
+    uint2 gid [[thread_position_in_grid]])
+{
+    int t  = (int)gid.x;
+    int ch = (int)gid.y;
+    if (t >= p.length || ch >= p.out_channels) return;
+    float sum = p.has_bias ? bias[ch] : 0.0f;
+    for (int k = 0; k < p.kernel_size; k++) {
+        int in_t = t - p.pad + k * p.dilation;
+        if (in_t < 0) in_t = 0; else if (in_t >= p.length) in_t = p.length - 1;
+        sum += in[ch * p.length + in_t] * weight[ch * p.kernel_size + k];
+    }
+    out[ch * p.length + t] = sum;
+}
+
+/* Rotate-half RoPE with sequence-length-normalized positions.
+ * data: [n_heads, seq, head_dim] in place. theta: [head_dim/2]. incr: [seq].
+ * angle = (incr[s]/seqnorm) * theta[d]; rotates halves (d, d+half).
+ * RopeParams: n_heads, head_dim, seq_len; inv_scale = 1/seqnorm. base unused.
+ * Grid: (head_dim/2, n_heads*seq, 1). */
+kernel void rope_half_norm_kernel(
+    device float       *data  [[buffer(0)]],
+    device const float *theta [[buffer(1)]],
+    device const float *incr  [[buffer(2)]],
+    constant int       &n_heads  [[buffer(3)]],
+    constant int       &seq_len  [[buffer(4)]],
+    constant int       &head_dim [[buffer(5)]],
+    constant float     &inv_scale [[buffer(6)]],
+    uint2 gid [[thread_position_in_grid]])
+{
+    int hf = head_dim / 2;
+    int d  = (int)gid.x;
+    int hs = (int)gid.y;
+    if (d >= hf || hs >= n_heads * seq_len) return;
+    int s = hs % seq_len;
+    float pos = incr[s] * inv_scale;
+    float angle = pos * theta[d];
+    float c = cos(angle), sn = sin(angle);
+    int base = hs * head_dim;
+    float x0 = data[base + d];
+    float x1 = data[base + hf + d];
+    data[base + d]        = x0 * c - x1 * sn;
+    data[base + hf + d] = x1 * c + x0 * sn;
+}
+
+/* LayerNorm with eps 1e-6 (denoiser). Same layout as layernorm_kernel. */
+kernel void layernorm6_kernel(
+    device const float *in      [[buffer(0)]],
+    device float       *out     [[buffer(1)]],
+    device const float *weight  [[buffer(2)]],
+    device const float *bias    [[buffer(3)]],
+    constant int       &n       [[buffer(4)]],
+    constant int       &dim     [[buffer(5)]],
+    constant int       &has_weight [[buffer(6)]],
+    uint2 gid [[thread_position_in_grid]],
+    uint simd_lane [[thread_index_in_simdgroup]],
+    uint simd_id [[simdgroup_index_in_threadgroup]])
+{
+    int row = gid.y; int tid = gid.x;
+    if (row >= n) return;
+    int tpr = 32;
+    float ps = 0.0f;
+    for (int i = tid; i < dim; i += tpr) ps += in[row*dim+i];
+    float mean = simd_sum(ps)/float(dim);
+    float pv = 0.0f;
+    for (int i = tid; i < dim; i += tpr){ float d=in[row*dim+i]-mean; pv+=d*d; }
+    float inv = rsqrt(simd_sum(pv)/float(dim) + 1e-6f);
+    for (int i = tid; i < dim; i += tpr){ float v=(in[row*dim+i]-mean)*inv; if(has_weight)v=v*weight[i]+bias[i]; out[row*dim+i]=v; }
+}
